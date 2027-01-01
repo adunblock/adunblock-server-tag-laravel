@@ -3,6 +3,7 @@
 namespace AdUnblock\ServerTagLaravel\Tests;
 
 use AdUnblock\ServerTagLaravel\ServerTagServiceProvider;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
@@ -13,6 +14,9 @@ class ServerTagTest extends TestCase
     private const SOURCES = 'https://sources.example/api/vendor_scripts';
     private const SCRIPT_1 = 'https://one.example/a.js';
     private const SCRIPT_2 = 'https://two.example/b.js';
+
+    /** @var callable the answer of SOURCES/outage, given the request's options */
+    private $answer;
 
     protected function getPackageProviders($app)
     {
@@ -29,6 +33,9 @@ class ServerTagTest extends TestCase
         parent::setUp();
         Http::fake([
             'sources.example/api/vendor_scripts/empty*' => Http::response([]),
+            'sources.example/api/vendor_scripts/outage*' => function ($request, $options) {
+                return ($this->answer)($options);
+            },
             '*' => Http::response([self::SCRIPT_1, self::SCRIPT_2]),
         ]);
     }
@@ -120,6 +127,77 @@ class ServerTagTest extends TestCase
         server_tag(self::SOURCES, 300, null, null, 'a.com');
         server_tag(self::SOURCES, 300, null, null, 'b.com');
         $this->assertSame(['a.com', 'b.com'], $this->requestedDomains());
+    }
+
+    private function outageUrls(): array
+    {
+        $seen = [];
+        server_tag(self::SOURCES . '/outage', 300, function ($scripts) use (&$seen) {
+            $seen = $scripts;
+            return '';
+        });
+        return $seen;
+    }
+
+    public function testFailedLookupIsTriedAgainOnlyAfterFiveMinutes(): void
+    {
+        $timeouts = [];
+        $this->answer = function ($options) use (&$timeouts) {
+            $timeouts[] = $options['timeout'];
+            throw new ConnectionException('timed out');
+        };
+        $this->assertSame([], $this->outageUrls());
+        $this->travel(4)->minutes();
+        $this->assertSame([], $this->outageUrls());
+        $this->assertSame([3], $timeouts);
+
+        $this->answer = function () {
+            return Http::response([self::SCRIPT_1]);
+        };
+        $this->travel(2)->minutes();
+        $this->assertSame([self::SCRIPT_1], $this->outageUrls());
+    }
+
+    public function testLastGoodListIsKeptForADay(): void
+    {
+        $this->answer = function () {
+            return Http::response([self::SCRIPT_1]);
+        };
+        $this->assertSame([self::SCRIPT_1], $this->outageUrls());
+
+        $lookups = 0;
+        $this->answer = function () use (&$lookups) {
+            $lookups++;
+            return Http::response('down', 500);
+        };
+        $this->travel(6)->minutes();
+        $this->assertSame([self::SCRIPT_1], $this->outageUrls());
+        $this->travel(4)->minutes();
+        $this->assertSame([self::SCRIPT_1], $this->outageUrls());
+        $this->assertSame(1, $lookups);
+
+        $this->travel(23)->hours();
+        $this->assertSame([self::SCRIPT_1], $this->outageUrls());
+        $this->travel(1)->hours();
+        $this->assertSame([], $this->outageUrls());
+    }
+
+    public function testOnePageWaitsForANewListAndTheOthersUseTheOldOne(): void
+    {
+        $this->answer = function () {
+            return Http::response([self::SCRIPT_1]);
+        };
+        $this->outageUrls();
+        $this->travel(6)->minutes();
+
+        $meanwhile = null;
+        $this->answer = function () use (&$meanwhile) {
+            $meanwhile = $this->outageUrls();
+            return Http::response([self::SCRIPT_2]);
+        };
+        $this->assertSame([self::SCRIPT_2], $this->outageUrls());
+        $this->assertSame([self::SCRIPT_1], $meanwhile);
+        $this->assertSame([self::SCRIPT_2], $this->outageUrls());
     }
 
     public function testWithDomainEncodesAndKeepsTheQuery(): void

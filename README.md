@@ -55,6 +55,8 @@ Specify a cache duration (in seconds) as the second parameter:
 
 This will cache the fetched scripts for 5 minutes (300 seconds), reducing external requests.
 
+If the lookup is slow or fails, a page view waits about 3 seconds at most, then no page asks again for 5 minutes, and the last script URL stays in use for up to a day. After a day without an answer, no tag is printed.
+
 ### Custom Script Attributes
 
 Pass an associative array as the fourth parameter to render extra attributes (including `data-*`) on the generated `<script>` tag:

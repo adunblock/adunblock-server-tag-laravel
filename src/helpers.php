@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 if (!function_exists('server_tag_render_attr')) {
     function server_tag_render_attr($key, $value)
@@ -75,6 +76,45 @@ if (!function_exists('server_tag_request_host')) {
     }
 }
 
+if (!function_exists('server_tag_sources')) {
+    /**
+     * The script URLs from the sources endpoint, cached for $cacheInterval.
+     *
+     * The lookup sits on the page view path, so it must not hold pages up when
+     * the endpoint is slow or down: one page waits 3 seconds at most, then no
+     * page asks again for 5 minutes, and the last good list is kept for a day.
+     */
+    function server_tag_sources($remoteUrl, $cacheInterval)
+    {
+        $jsFiles = Cache::get($remoteUrl);
+        if (is_array($jsFiles)) {
+            return $jsFiles;
+        }
+
+        $retryWait = 300;
+        $lastKey = $remoteUrl . '#last';
+        $last = Cache::get($lastKey);
+        if (is_array($last)) {
+            // Only this page waits for the new list; the others keep the old one.
+            Cache::put($remoteUrl, $last, $retryWait);
+        }
+        try {
+            $jsFiles = Http::timeout(3)->get($remoteUrl)->throw()->json();
+            if (!is_array($jsFiles)) {
+                throw new \UnexpectedValueException('Expected a JSON array');
+            }
+            Cache::put($lastKey, $jsFiles, 86400);
+            Cache::put($remoteUrl, $jsFiles, $cacheInterval);
+        } catch (\Exception $e) {
+            Log::error('AdUnblock: script lookup failed: ' . $e->getMessage());
+            // Read again: another page's lookup may have succeeded meanwhile.
+            $jsFiles = Cache::get($lastKey, []);
+            Cache::put($remoteUrl, $jsFiles, $retryWait);
+        }
+        return $jsFiles;
+    }
+}
+
 if (!function_exists('server_tag')) {
     /**
      * Renders the AdUnblock script tag.
@@ -96,18 +136,7 @@ if (!function_exists('server_tag')) {
             $domain !== null ? $domain : server_tag_request_host()
         );
 
-        $jsFiles = Cache::remember($remoteUrl, $cacheInterval, function () use ($remoteUrl) {
-            try {
-                $response = Http::get($remoteUrl);
-                $response->throw();
-                $data = $response->json();
-                // Ensure we return an array
-                return is_array($data) ? $data : [];
-            } catch (\Exception $e) {
-                // Log the error or handle it as needed
-                return [];
-            }
-        });
+        $jsFiles = server_tag_sources($remoteUrl, $cacheInterval);
 
         if (is_callable($renderScript)) {
             return $renderScript($jsFiles);
